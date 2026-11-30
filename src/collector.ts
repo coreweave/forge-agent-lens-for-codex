@@ -17,6 +17,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 
 import {configError, resolveConfig, type ResolvedConfig} from './config.js';
+import {writeLastExport} from './lastExport.js';
 import {acquireLock} from './lock.js';
 import {log, setVerbose} from './log.js';
 import type {ReconstructedTurn} from './model.js';
@@ -105,14 +106,16 @@ async function main(): Promise<void> {
 /**
  * Reconstruct + emit the just-finished turn(s). `makeTracing` is injected so a
  * test can drive the whole pipeline with an in-memory exporter (and assert the
- * cursor advances only on a successful export).
+ * cursor advances only on a successful export). `saveLastExport` is injected so
+ * a test can see, or fail, the record written for `status`.
  */
 export async function collect(
   transcriptPath: string,
   sessionId: string,
   payload: StopPayload,
   config: ResolvedConfig,
-  makeTracing: (config: ResolvedConfig) => TracingHandle = buildTracing
+  makeTracing: (config: ResolvedConfig) => TracingHandle = buildTracing,
+  saveLastExport: typeof writeLastExport = writeLastExport
 ): Promise<CollectResult> {
   const fromOffset = await readOffset(sessionId);
   const sessionMetadata = await readSessionMetadata(transcriptPath);
@@ -162,6 +165,18 @@ export async function collect(
     return {sessionId, transcriptPath, exported: false, turns: []};
   }
 
+  // Saved for `status`. Best effort, and after the cursor commit on success: a
+  // failed or interrupted write must not make an exported turn go out again.
+  // An endpoint can echo the key back in its error; `status` never shows it.
+  const apiKey = config.apiKey.trim();
+  const recordLastExport = (error: string | null) =>
+    saveLastExport({
+      at: new Date().toISOString(),
+      project: config.projectId,
+      result: error === null ? 'success' : 'failure',
+      error: error && apiKey ? error.replaceAll(apiKey, '[redacted]') : error,
+    }).catch(() => {});
+
   const tracing = makeTracing(config);
   const emitted: EmittedTurn[] = [];
   let exported = false;
@@ -192,13 +207,9 @@ export async function collect(
 
   // leave the cursor untouched so the next stop retries the unexported turn(s)
   if (!exported) {
-    return {
-      sessionId,
-      transcriptPath,
-      exported: false,
-      turns: [],
-      error: exportError ?? 'trace export failed',
-    };
+    const error = exportError ?? 'trace export failed';
+    await recordLastExport(error);
+    return {sessionId, transcriptPath, exported: false, turns: [], error};
   }
 
   const committed = offsetAfterLines(
@@ -206,7 +217,12 @@ export async function collect(
     result.consumedLines,
     fromOffset
   );
-  await writeOffset(sessionId, committed);
+  try {
+    await writeOffset(sessionId, committed);
+  } finally {
+    // the endpoint accepted the turns even if the cursor write failed
+    await recordLastExport(null);
+  }
   log('info', `emitted ${result.turns.length} turn(s)`, {
     sessionId,
     chats: result.turns.reduce((n, t) => n + t.chats.length, 0),

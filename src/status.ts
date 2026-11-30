@@ -12,6 +12,7 @@
  */
 import {configError, type ResolvedConfig} from './config.js';
 import {CODEX_SESSIONS_DIR, LOG_FILE, VERSION} from './constants.js';
+import type {LastExport} from './lastExport.js';
 
 export interface StatusReport {
   version: string;
@@ -26,14 +27,22 @@ export interface StatusReport {
   rolloutFileCount: number;
   ready: boolean;
   error: string | null;
+  /** Outcome of the most recent export to the configured project. */
+  lastExport: 'success' | 'failure' | 'unknown';
+  lastExportAt: string | null;
+  lastExportError: string | null;
 }
 
 export function buildStatusReport(
   config: ResolvedConfig,
   hookInstalled: boolean,
-  rolloutFileCount: number
+  rolloutFileCount: number,
+  lastExport: LastExport | null
 ): StatusReport {
   const error = configError(config) ?? null;
+  // A record for another project says nothing about this one.
+  const last =
+    lastExport && lastExport.project === config.projectId ? lastExport : null;
   return {
     version: VERSION,
     hookInstalled,
@@ -47,5 +56,8 @@ export function buildStatusReport(
     rolloutFileCount,
     ready: error === null,
     error,
+    lastExport: last?.result ?? 'unknown',
+    lastExportAt: last?.at ?? null,
+    lastExportError: last?.error ?? null,
   };
 }

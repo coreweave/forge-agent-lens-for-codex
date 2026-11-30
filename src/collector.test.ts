@@ -13,6 +13,7 @@ import {describe, expect, it} from 'vitest';
 
 import {collect, collectAllSessions} from './collector.js';
 import type {ResolvedConfig} from './config.js';
+import type {LastExport} from './lastExport.js';
 import {readOffset} from './rollout/cursor.js';
 import {
   FIXTURE_SESSION_ID,
@@ -169,6 +170,64 @@ describe('collect', () => {
     const retry = inMemory();
     await collect(file, session, payload(session, file), CFG, retry.make);
     expect(retry.exporter.getFinishedSpans().length).toBeGreaterThan(0);
+    expect(await readOffset(session)).toBeGreaterThan(0);
+  });
+
+  it('records each export attempt, and nothing for a run with no new turn', async () => {
+    const session = randomUUID();
+    const file = await writeRollout(multiToolTurn());
+    const records: LastExport[] = [];
+    const offsets: number[] = [];
+    const save = async (record: LastExport) => {
+      records.push(record);
+      offsets.push(await readOffset(session));
+    };
+    const run = (make: ReturnType<typeof inMemory>['make']) =>
+      collect(file, session, payload(session, file), CFG, make, save);
+
+    await run(inMemory(true).make);
+    await run(inMemory().make);
+    await run(inMemory().make);
+    expect(records).toMatchObject([
+      {project: 'ent/proj', result: 'failure', error: 'export boom'},
+      {project: 'ent/proj', result: 'success', error: null},
+    ]);
+    expect(Date.parse(records[0]!.at)).not.toBeNaN();
+    // a success is recorded after the cursor write
+    expect(offsets[0]).toBe(0);
+    expect(offsets[1]).toBeGreaterThan(0);
+  });
+
+  it('keeps the API key out of the recorded error', async () => {
+    const session = randomUUID();
+    const file = await writeRollout(multiToolTurn());
+    const records: LastExport[] = [];
+    await collect(
+      file,
+      session,
+      payload(session, file),
+      // the stub's error is 'export boom'; the header drops the padding
+      {...CFG, apiKey: ' boom '},
+      inMemory(true).make,
+      async record => void records.push(record)
+    );
+    expect(records[0]!.error).toBe('export [redacted]');
+  });
+
+  it('still commits the export when the record cannot be saved', async () => {
+    const session = randomUUID();
+    const file = await writeRollout(multiToolTurn());
+    const result = await collect(
+      file,
+      session,
+      payload(session, file),
+      CFG,
+      inMemory().make,
+      async () => {
+        throw new Error('disk full');
+      }
+    );
+    expect(result.exported).toBe(true);
     expect(await readOffset(session)).toBeGreaterThan(0);
   });
 
