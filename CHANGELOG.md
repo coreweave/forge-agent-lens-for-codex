@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/coreweave/forge-agent-lens-for-codex/compare/v0.1.1...v0.1.2) (2026-12-01)
+
+
+### Features
+
+* show the last export result in status ([77aeb15](https://github.com/coreweave/forge-agent-lens-for-codex/commit/77aeb15b706430f0899961667f595d15ad116a70))
+* show the last export result in status ([5031846](https://github.com/coreweave/forge-agent-lens-for-codex/commit/5031846fe5499aca4e6a63763eb601fee607aa5b))
+
 ## [0.1.1](https://github.com/coreweave/forge-agent-lens-for-codex/compare/v0.1.0...v0.1.1) (2026-10-09)
 
 
