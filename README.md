@@ -138,6 +138,8 @@ forge-agent-lens-for-codex uninstall
 ```
 
 Status reports only whether an API key resolved; it never prints the secret.
+It also shows whether the last export to the configured project succeeded,
+and the time and error when it failed.
 Uninstall removes only the `forge-agent-lens-for-codex-hook` handler and
 preserves unrelated hook groups and handlers.
 

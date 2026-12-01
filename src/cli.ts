@@ -39,6 +39,7 @@ import {
   validateHooksFile,
   writeShim,
 } from './install.js';
+import {readLastExport} from './lastExport.js';
 import {setVerbose} from './log.js';
 import {baselineExistingSessions} from './rollout/baseline.js';
 import {listRolloutFiles} from './rollout/sessions.js';
@@ -157,8 +158,14 @@ async function status(): Promise<void> {
   const installed = await hooksInstalled();
   const rolloutCount = (await listRolloutFiles()).length;
 
+  const report = buildStatusReport(
+    config,
+    installed,
+    rolloutCount,
+    await readLastExport()
+  );
+
   if (process.argv.includes('--json')) {
-    const report = buildStatusReport(config, installed, rolloutCount);
     console.log(JSON.stringify(report, null, 2));
     return;
   }
@@ -177,6 +184,13 @@ async function status(): Promise<void> {
     `  sessions:        ${CODEX_SESSIONS_DIR} (${rolloutCount} rollout file(s))`
   );
   console.log(`  status:          ${err ? `not ready — ${err}` : 'ready'}`);
+  console.log(
+    `  last export:     ${
+      report.lastExport === 'failure'
+        ? `failure at ${report.lastExportAt} — ${report.lastExportError}`
+        : report.lastExport
+    }`
+  );
   if (rolloutCount === 0) {
     console.log(
       `\n  ⚠ no rollout files found yet — they appear after you run Codex.` +
