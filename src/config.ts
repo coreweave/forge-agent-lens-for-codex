@@ -17,6 +17,8 @@ import {join} from 'node:path';
 import {DEFAULT_PROVIDER_NAME, ENV, SETTINGS_FILE} from './constants.js';
 
 const DEFAULT_WANDB_BASE_URL = 'https://api.wandb.ai';
+/** `wandb login` saves the W&B cloud key under this name since wandb 0.31. */
+const FORGE_NETRC_MACHINE = 'api.forge.coreweave.com';
 /** Default when neither env nor settings specify it. */
 const DEFAULT_CAPTURE_CONTENT = true;
 
@@ -84,7 +86,7 @@ export async function resolveConfig(
 
   const apiKey =
     process.env[ENV.WANDB_API_KEY] ??
-    (await apiKeyFromNetrc(netrcMachine())) ??
+    (await apiKeyFromNetrc(netrcMachines())) ??
     '';
 
   const projectId =
@@ -148,9 +150,19 @@ function nonEmptyString(value: string | undefined): string | undefined {
   return normalized || undefined;
 }
 
-function netrcMachine(): string {
-  const baseUrl = process.env[ENV.WANDB_BASE_URL] ?? DEFAULT_WANDB_BASE_URL;
-  return netrcMachineForBaseUrl(baseUrl);
+/** The `.netrc` machines that can hold the API key, in lookup order. */
+function netrcMachines(): string[] {
+  const baseUrl = process.env[ENV.WANDB_BASE_URL];
+  const machine = netrcMachineForBaseUrl(baseUrl ?? DEFAULT_WANDB_BASE_URL);
+  // With either variable set the key goes to a server the user picked, so the
+  // name the cloud key is saved under is tried only when neither is set.
+  if (
+    baseUrl === undefined &&
+    process.env[ENV.WF_TRACE_SERVER_URL] === undefined
+  ) {
+    return [FORGE_NETRC_MACHINE, machine];
+  }
+  return [machine];
 }
 
 export function netrcMachineForBaseUrl(baseUrl: string): string {
@@ -161,10 +173,15 @@ export function netrcMachineForBaseUrl(baseUrl: string): string {
   }
 }
 
-async function apiKeyFromNetrc(machine: string): Promise<string | undefined> {
+async function apiKeyFromNetrc(
+  machines: string[]
+): Promise<string | undefined> {
   try {
     const raw = await fs.readFile(join(homedir(), '.netrc'), 'utf8');
-    return apiKeyFromNetrcText(raw, machine);
+    for (const machine of machines) {
+      const apiKey = apiKeyFromNetrcText(raw, machine);
+      if (apiKey !== undefined) return apiKey;
+    }
   } catch {
     // no netrc / unreadable → fall through
   }

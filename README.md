@@ -59,9 +59,11 @@ to backfill it deliberately.
 
 Forge SDK owns trace-server resolution and transport. Use `WANDB_BASE_URL` for a
 custom W&B deployment or `WF_TRACE_SERVER_URL` for an explicit trace-server
-override. When resolving `.netrc`, `forge-agent-lens-for-codex` looks up
-`api.wandb.ai` by default or the host (including a custom port) from
-`WANDB_BASE_URL`.
+override. When resolving `.netrc` with neither variable set,
+`forge-agent-lens-for-codex` looks up `api.forge.coreweave.com`, the name
+`wandb login` writes since wandb 0.31, and then `api.wandb.ai`. Otherwise it
+looks up the host (including a custom port) from `WANDB_BASE_URL`, or
+`api.wandb.ai` when only `WF_TRACE_SERVER_URL` is set.
 
 State, settings, and the collector log live under
 `~/.forge-agent-lens-for-codex/`. Set `FORGE_CODEX_HOME` only for isolated
