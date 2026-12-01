@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-PackageName: forge-agent-lens-for-codex
 
-import {readFile, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
@@ -99,7 +101,24 @@ describe('resolveConfig precedence', () => {
   });
 });
 
+async function stubNetrc(text: string): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), 'fc-netrc-'));
+  await writeFile(join(home, '.netrc'), text);
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('WANDB_API_KEY', undefined);
+  vi.stubEnv('WANDB_BASE_URL', undefined);
+  vi.stubEnv('WF_TRACE_SERVER_URL', undefined);
+}
+
+const OLD_NAME = 'machine api.wandb.ai login user password old-key\n';
+const NEW_NAME =
+  'machine api.forge.coreweave.com login user password new-key\n';
+
 describe('netrc resolution', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('uses the WANDB_BASE_URL host for custom deployments', () => {
     const machine = netrcMachineForBaseUrl('https://wandb.example.test/path');
     expect(machine).toBe('wandb.example.test');
@@ -116,6 +135,28 @@ describe('netrc resolution', () => {
     expect(netrcMachineForBaseUrl('https://wandb.example.test:8080/path')).toBe(
       'wandb.example.test:8080'
     );
+  });
+
+  it('prefers the name wandb login writes since wandb 0.31', async () => {
+    await stubNetrc(OLD_NAME + NEW_NAME);
+    expect((await resolveConfig({})).apiKey).toBe('new-key');
+  });
+
+  it('falls back to the older name', async () => {
+    await stubNetrc(OLD_NAME);
+    expect((await resolveConfig({})).apiKey).toBe('old-key');
+  });
+
+  it('looks up only the WANDB_BASE_URL host when it is set', async () => {
+    await stubNetrc(OLD_NAME + NEW_NAME);
+    vi.stubEnv('WANDB_BASE_URL', 'https://api.wandb.ai');
+    expect((await resolveConfig({})).apiKey).toBe('old-key');
+  });
+
+  it('skips the new name when the trace server is overridden', async () => {
+    await stubNetrc(OLD_NAME + NEW_NAME);
+    vi.stubEnv('WF_TRACE_SERVER_URL', 'http://localhost:6345');
+    expect((await resolveConfig({})).apiKey).toBe('old-key');
   });
 });
 

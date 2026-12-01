@@ -31,6 +31,7 @@ export const DEFAULT_PROVIDER_NAME = 'openai';
 export const ENV = {
   WANDB_API_KEY: 'WANDB_API_KEY',
   WANDB_BASE_URL: 'WANDB_BASE_URL',
+  WF_TRACE_SERVER_URL: 'WF_TRACE_SERVER_URL',
   FORGE_TRACE_PROJECT: 'FORGE_TRACE_PROJECT',
   /** Provider stamped on emitted model spans; set for a proxy/bridge upstream (default `openai`). */
   PROVIDER_NAME: 'FORGE_CODEX_PROVIDER_NAME',
