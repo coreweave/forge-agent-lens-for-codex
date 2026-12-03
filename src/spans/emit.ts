@@ -18,6 +18,7 @@ import type {
 } from '../model.js';
 import {CODEX, INTEGRATION, MCP} from '../semconv.js';
 import {chatOutputMessages, finalMessages} from './messages.js';
+import {sanitizeText} from './sanitize.js';
 
 const AGENT_NAME = 'codex';
 const INTEGRATION_NAME = 'forge-agent-lens-for-codex';
@@ -49,7 +50,7 @@ export async function emitTurn(
       attributes[INTEGRATION.CODEX_CLI_VERSION] = turn.cliVersion;
     }
     if (includeContent && turn.cwd) {
-      attributes[CODEX.CWD] = truncate(turn.cwd);
+      attributes[CODEX.CWD] = captureText(turn.cwd);
     }
 
     const conversation = tracing.startConversation({
@@ -63,7 +64,7 @@ export async function emitTurn(
       startTime: turn.startTime,
       userMessage:
         includeContent && turn.userMessage
-          ? truncate(turn.userMessage)
+          ? captureText(turn.userMessage)
           : undefined,
     });
 
@@ -130,7 +131,9 @@ function emitTool(
     name: tool.name,
     toolCallId: tool.callId,
     args:
-      includeContent && tool.arguments ? truncate(tool.arguments) : undefined,
+      includeContent && tool.arguments
+        ? captureText(tool.arguments)
+        : undefined,
     startTime: clamp(tool.startTime, turn.startTime, turn.endTime),
   });
   if (tool.mcpServer) {
@@ -138,7 +141,9 @@ function emitTool(
   }
   toolSpan.end({
     result:
-      includeContent && tool.result != null ? truncate(tool.result) : undefined,
+      includeContent && tool.result != null
+        ? captureText(tool.result)
+        : undefined,
     endTime: clamp(tool.endTime, turn.startTime, turn.endTime),
   });
 }
@@ -160,22 +165,23 @@ function usage(value: NormalizedUsage | undefined): Usage {
 function truncateMessages(messages: Message[]): Message[] {
   return messages.map(message => ({
     ...message,
-    ...(message.content ? {content: truncate(message.content)} : {}),
+    ...(message.content ? {content: captureText(message.content)} : {}),
     ...(message.parts ? {parts: message.parts.map(truncatePart)} : {}),
   }));
 }
 
 function truncatePart(part: MessagePart): MessagePart {
   if ('content' in part && part.content) {
-    return {...part, content: truncate(part.content)};
+    return {...part, content: captureText(part.content)};
   }
   if (part.type === 'tool_call' && part.arguments) {
-    return {...part, arguments: truncate(part.arguments)};
+    return {...part, arguments: captureText(part.arguments)};
   }
   return part;
 }
 
-function truncate(value: string): string {
+function captureText(text: string): string {
+  const value = sanitizeText(text);
   const buffer = Buffer.from(value, 'utf8');
   if (buffer.byteLength <= MAX_CONTENT_BYTES) return value;
   const keepBytes =

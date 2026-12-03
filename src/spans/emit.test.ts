@@ -155,6 +155,48 @@ describe('emitTurn', () => {
     ).toBeDefined();
   });
 
+  it('redacts captured credentials and preserves identifiers in emitted spans', async () => {
+    const turn = turnFromFixture();
+    const secret = 'synthetic-private-value';
+    const message = JSON.stringify({id: '42e3', authorization: secret});
+    const expected = JSON.stringify({id: '42e3', authorization: '[REDACTED]'});
+    turn.userMessage = message;
+    turn.finalAssistantMessage = message;
+    turn.chats[0]!.reasoning = message;
+    turn.chats[0]!.text = message;
+    turn.chats[0]!.toolCalls[0]!.arguments = message;
+    turn.tools[0]!.arguments = message;
+    turn.tools[0]!.result = `fetch failed: https://example.test/?token=${secret}&status=403`;
+    exporter.reset();
+    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME);
+
+    const emitted = exporter.getFinishedSpans();
+    const root = emitted.find(span => op(span) === 'invoke_agent')!;
+    const chat = emitted.find(span => op(span) === 'chat')!;
+    const tool = emitted.find(span => op(span) === 'execute_tool')!;
+    expect(JSON.stringify(emitted.map(span => span.attributes))).not.toContain(
+      secret
+    );
+    expect(
+      JSON.parse(String(root.attributes['gen_ai.input.messages']))[0].parts
+    ).toEqual([{type: 'text', content: expected}]);
+    expect(
+      JSON.parse(String(root.attributes['gen_ai.output.messages']))[0].content
+    ).toBe(expected);
+    expect(
+      JSON.parse(String(chat.attributes['gen_ai.output.messages']))[0].parts
+    ).toMatchObject([
+      {content: expected},
+      {content: expected},
+      {arguments: expected},
+    ]);
+    expect(tool.attributes).toMatchObject({
+      'gen_ai.tool.call.arguments': expected,
+      'gen_ai.tool.call.result':
+        'fetch failed: https://example.test/?token=[REDACTED]&status=403',
+    });
+  });
+
   it('backdates and clamps child timestamps to the turn window', async () => {
     const turn = turnFromFixture();
     turn.chats[0]!.startTime = new Date(turn.startTime.getTime() - 1000);
