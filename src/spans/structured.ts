@@ -19,6 +19,7 @@ const SECRET_FIELD =
   /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token)$/i;
 const REDACTED_JSON = '"[REDACTED]"';
 const BOM = '\uFEFF';
+const URL_TAIL = /(?<=(?<![a-z\d+.-])[a-z][a-z\d+.-]*):\/\/[^\s"]*/iy;
 
 /** Replace sensitive value ranges without reserializing adjacent JSON literals. */
 export function redactJson(
@@ -113,7 +114,7 @@ export function redactJson(
 export function redactJsonFragments(
   text: string,
   redactDocument: (line: string) => string | undefined,
-  redactHeaders: (text: string) => string
+  redactHeaders: (text: string, decoded?: string) => string
 ): string {
   let field: string | undefined;
   let expectsValue = false;
@@ -134,13 +135,16 @@ export function redactJsonFragments(
     const firstTokenOffset = scanner.getTokenOffset();
 
     for (; token !== SyntaxKind.EOF; token = scanner.scan()) {
-      if (
-        !expectsValue &&
-        field !== undefined &&
-        token === SyntaxKind.ColonToken
-      ) {
-        expectsValue = true;
-        continue;
+      const start = scanner.getTokenOffset();
+      if (token === SyntaxKind.ColonToken) {
+        // Skip URL slashes before `scanner` treats them as comment trivia.
+        URL_TAIL.lastIndex = start;
+        if (URL_TAIL.test(source)) scanner.setPosition(URL_TAIL.lastIndex);
+
+        if (!expectsValue && field !== undefined) {
+          expectsValue = true;
+          continue;
+        }
       }
 
       const quoted = token === SyntaxKind.StringLiteral;
@@ -148,16 +152,26 @@ export function redactJsonFragments(
       if (quoted && expectsValue && field !== undefined) {
         const end = scanner.getPosition();
         const secret = SECRET_FIELD.test(field);
-        const truncated =
-          error === ScanError.UnexpectedEndOfString && end === source.length;
-        if (error === ScanError.None || (secret && truncated)) {
-          const start = scanner.getTokenOffset();
+        if (secret || error === ScanError.None) {
           continuedSecret ||= secret && start === firstTokenOffset;
-          pieces.push(
-            redactHeaders(line.slice(offset, start)),
-            secret ? REDACTED_JSON : line.slice(start, end)
-          );
-          offset = end;
+          if (start >= offset) {
+            // Include the opening quote to detect a header spanning the fragment.
+            const prefix = redactHeaders(line.slice(offset, start + 1));
+            if (prefix.endsWith('"')) {
+              const raw = line.slice(start, end);
+              pieces.push(
+                prefix.slice(0, -1),
+                secret
+                  ? REDACTED_JSON
+                  : redactHeaders(raw, scanner.getTokenValue())
+              );
+            } else {
+              pieces.push(prefix);
+              const carriageReturn = line.indexOf('\r', start);
+              offset = carriageReturn === -1 ? line.length : carriageReturn;
+            }
+          }
+          offset = Math.max(offset, end);
         }
         field = undefined;
       } else {

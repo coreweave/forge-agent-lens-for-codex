@@ -248,26 +248,54 @@ Output:
 Authorization: Bearer ${PRIVATE}
 \`\`\`json
 {
-  "access_token": "${PRIVATE}", "message": "Authorization: denied", "n": 1.00e+03,
+  "access_token": "${PRIVATE}", "message": "request failed\\nAuthor\\u0069zation: Bearer ${PRIVATE}\\nretrying", "n": 1.00e+03,
   "status": "retry",
   "api\\u005fkey"
     :
     "${PRIVATE}\\"suffix"
 }
 \`\`\`
-request failed: https://example.test/?jwt=${PRIVATE}&retry=1`;
+request failed: https://example.test/a//b?jwt=${PRIVATE}&retry=1 {"api_key":"${PRIVATE}","status":"retry"}
+fetch failed: ftp://example.test/a {"api_key":"${PRIVATE}"}
+read failed: file:///tmp/input {"api_key":"${PRIVATE}"}`;
 
-  expect(sanitizeText(input)).toBe(
-    input
-      .replace(`Bearer ${PRIVATE}`, '[REDACTED]')
-      .replace(`"${PRIVATE}\\"suffix"`, '"[REDACTED]"')
-      .replace(`"${PRIVATE}"`, '"[REDACTED]"')
-      .replace(`jwt=${PRIVATE}`, 'jwt=[REDACTED]')
-  );
+  expect
+    .soft(sanitizeText(input))
+    .toBe(
+      input
+        .replace(`Bearer ${PRIVATE}`, '[REDACTED]')
+        .replace(
+          `Author\\u0069zation: Bearer ${PRIVATE}`,
+          'Author\\u0069zation: [REDACTED]'
+        )
+        .replace(`"${PRIVATE}\\"suffix"`, '"[REDACTED]"')
+        .replace(`"${PRIVATE}"`, '"[REDACTED]"')
+        .replace(`jwt=${PRIVATE}`, 'jwt=[REDACTED]')
+        .replaceAll(`"api_key":"${PRIVATE}"`, '"api_key":"[REDACTED]"')
+    );
+
+  expect
+    .soft(
+      sanitizeText(
+        String.raw`Cookie: metadata={"api_key":"fake\q"}; session=artificial-cookie`
+      )
+    )
+    .toBe('Cookie: [REDACTED]');
+  expect
+    .soft(
+      sanitizeText(
+        String.raw`fragment {"message":"https://example.test/a\u0026?token=artificial-token\nAuthorization: Bearer dummy\nretrying"}`
+      )
+    )
+    .toBe(
+      String.raw`fragment {"message":"https://example.test/a\u0026?token=[REDACTED]\nAuthorization: [REDACTED]\nretrying"}`
+    );
+  const emptyHeader = String.raw`fragment {"message":"Authorization:\rretrying","n":1.00e+03}`;
+  expect(sanitizeText(emptyHeader)).toBe(emptyHeader);
 });
 
 it('masks complete and truncated quoted credentials in incomplete JSON', () => {
-  const input = `\uFEFF{\n  "status": "retry", "api_key": "${PRIVATE}",\n  "offset": -0, "access_token":\n    "${PRIVATE}`;
+  const input = `\uFEFF{\n  "status": "retry", "api_key": "${PRIVATE}\\q",\n  "offset": -0, "access_token":\n    "${PRIVATE}`;
 
   expect
     .soft(sanitizeText(input))

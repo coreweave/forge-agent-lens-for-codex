@@ -6,6 +6,11 @@
 import {MAX_DEPTH, redactJson, redactJsonFragments} from './structured.js';
 
 const OUTPUT_MARKER = '\nOutput:\n';
+const HEADER_VALUE =
+  /(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)[^\r\n]+/gi;
+const HEADER_LINE = /[^\r\n]+/g;
+const JSON_ESCAPE = /\\(?:u[0-9a-f]{4}|.)/gi;
+const REDACTED = '[REDACTED]';
 
 /** Redact captured documents, script output envelopes, and plain header lines. */
 export function sanitizeText(
@@ -40,9 +45,34 @@ function sanitizeAtDepth(
   }
 }
 
-function redactHeaders(text: string): string {
-  return text.replace(
-    /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key)(\s*:\s*)[^\r\n]+/gi,
-    '$1$2[REDACTED]'
-  );
+function redactHeaders(text: string, decoded?: string): string {
+  if (decoded === undefined) return text.replace(HEADER_VALUE, `$1${REDACTED}`);
+
+  const pieces: string[] = [];
+  const escapes = text.matchAll(JSON_ESCAPE);
+  let escape = escapes.next();
+  let rawOverhead = '"'.length;
+  let offset = 0;
+
+  for (const line of decoded.matchAll(HEADER_LINE)) {
+    for (const header of line[0].matchAll(HEADER_VALUE)) {
+      const start = rawOffset(line.index + header.index + header[1]!.length);
+      const end = rawOffset(line.index + header.index + header[0].length);
+      pieces.push(text.slice(offset, start), REDACTED);
+      offset = end;
+    }
+  }
+  if (!pieces.length) return text;
+
+  pieces.push(text.slice(offset));
+  return pieces.join('');
+
+  function rawOffset(index: number): number {
+    while (!escape.done && escape.value.index < index + rawOverhead) {
+      rawOverhead += escape.value[0].length - 1;
+      escape = escapes.next();
+    }
+
+    return index + rawOverhead;
+  }
 }
