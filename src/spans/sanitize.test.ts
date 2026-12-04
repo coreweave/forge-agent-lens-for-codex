@@ -114,17 +114,30 @@ it('redacts nested queries and complete parenthesized values at supported depths
     );
   }
 
+  for (const [depth, key] of [
+    [0, '%252574oken'],
+    [1, '%2574oken'],
+  ] as const) {
+    const nested = `https://inner.test/?${key}=${PRIVATE}&%63lient_id=keep#preview`;
+    const clean = nested.replace(PRIVATE, '[REDACTED]');
+    expect(sanitizeText(encodeLayers(nested, depth))).toBe(
+      encodeLayers(clean, depth)
+    );
+  }
+
   const wrapped = `(https://inner.test/?token=${PRIVATE}(part)), retrying`;
   expect(sanitizeText(wrapped)).toBe(
     '(https://inner.test/?token=[REDACTED]), retrying'
   );
   const tooDeep = encodeLayers(`https://inner.test/?token=${PRIVATE}`, 4);
   expect(sanitizeText(tooDeep)).toBe(tooDeep);
-  const tooDeepKey = encodeLayers(
-    `https://inner.test/?%2569d_token=${PRIVATE}`,
-    3
-  );
-  expect(sanitizeText(tooDeepKey)).toBe(tooDeepKey);
+  for (const depth of [2, 3]) {
+    const tooDeepKey = encodeLayers(
+      `https://inner.test/?%2569d_token=${PRIVATE}`,
+      depth
+    );
+    expect(sanitizeText(tooDeepKey)).toBe(tooDeepKey);
+  }
 });
 
 it('preserves link boundaries and ordinary keys when redacting query credentials', () => {

@@ -116,9 +116,13 @@ function queryLayer(depth: number) {
 }
 
 function decodeQueryKey(key: string, outerDepth: number): string {
+  const maxDecodes =
+    outerDepth === MAX_QUERY_ENCODING_DEPTH
+      ? MAX_QUERY_ENCODING_DEPTH + 1
+      : MAX_QUERY_ENCODING_DEPTH;
   let decoded = key;
 
-  for (let depth = 0; depth <= outerDepth; depth++) {
+  for (let depth = 0; depth < maxDecodes; depth++) {
     if (!decoded.includes('%')) return decoded;
 
     try {
