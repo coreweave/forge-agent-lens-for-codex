@@ -170,7 +170,7 @@ describe('emitTurn', () => {
     turn.chats[0]!.reasoning = message('reasoning');
     turn.chats[0]!.text = message('chat');
     turn.chats[0]!.toolCalls[0]!.arguments = message('chat-arguments');
-    turn.tools[0]!.arguments = String.raw`{"note":"synthetic\u002dconfigured-api-key-value https://example.test/?token=synthetic-tool-arguments"}`;
+    turn.tools[0]!.arguments = String.raw`{"note":"synthetic\u002dconfigured-api-key-value https://example.test/?token=synthetic-tool-arguments","echo":"synthetic\u002dconfigured-api-key-value","label":"\u0078","n":1.00e+03}`;
     const truncation = '…[truncated]';
     const result = 'fetch failed: https://example.test/?token=';
     const resultSuffix = '&status=403\n';
@@ -206,25 +206,90 @@ describe('emitTurn', () => {
       {content: expected('chat')},
       {arguments: expected('chat-arguments')},
     ]);
-    expect(tool.attributes).toMatchObject({
-      'gen_ai.tool.call.arguments':
-        '{"note":"[REDACTED] https://example.test/?token=[REDACTED]"}',
-      'gen_ai.tool.call.result': `${result}${redacted}${resultSuffix}${padding}${redacted}${truncation}`,
-    });
+    expect(tool.attributes['gen_ai.tool.call.arguments']).toBe(
+      String.raw`{"note":"[REDACTED] https://example.test/?token=[REDACTED]","echo":"[REDACTED]","label":"\u0078","n":1.00e+03}`
+    );
+    expect(tool.attributes['gen_ai.tool.call.result']).toBe(
+      `${result}${redacted}${resultSuffix}${padding}${redacted}${truncation}`
+    );
   });
 
-  it('redacts credential fields when the configured key overlaps their names', async () => {
+  it.each([
+    {
+      apiKey: 'k',
+      input: '{"api_key":"synthetic-other-secret"}',
+      expected: '{"api_[REDACTED]ey":"[REDACTED]"}',
+    },
+    {
+      apiKey: 'true',
+      input: String.raw`{"enabled":true,"note":"\u0074rue","n":1.00e+03}`,
+      expected: '{"enabled":"[REDACTED]","note":"[REDACTED]","n":1.00e+03}',
+    },
+    {
+      apiKey: '"',
+      input: String.raw`tool said "example"
+{"note":"synthetic \"quoted\"","enabled":true}`,
+      expected:
+        'tool said [REDACTED]example[REDACTED]\n{"note":"synthetic [REDACTED]quoted[REDACTED]","enabled":true}',
+    },
+    {
+      apiKey: '\n',
+      input: '{\n"note":"first\\nsecond"\n}',
+      expected: '{\n"note":"first[REDACTED]second"\n}',
+    },
+    {
+      apiKey: '[12345]',
+      input: String.raw`{"note":"[12345]","escaped":"\u005b12345]","nested":"{\"arr\":[12345],\"n\":42}"}`,
+      expected: String.raw`{"note":"[REDACTED]","escaped":"[REDACTED]","nested":"{\"arr\":\"[REDACTED]\",\"n\":42}"}`,
+    },
+    {
+      apiKey: 'sentinel\n[0]',
+      input: 'before sentinel\n[0]\nafter',
+      expected: 'before [REDACTED]\nafter',
+    },
+    {
+      apiKey: 'Output:\n[0]',
+      input: 'Script completed\nOutput:\n[0]',
+      expected: 'Script completed\n[REDACTED]',
+    },
+    {
+      apiKey: '\n[0]',
+      input: 'Script completed\nOutput:\n[\n[0]\n]',
+      expected: 'Script completed\nOutput:\n[\n[0]\n]',
+    },
+  ])(
+    'masks configured keys while keeping JSON valid ($apiKey)',
+    async ({apiKey, input, expected}) => {
+      const turn = turnFromFixture();
+      turn.tools[0]!.arguments = input;
+      turn.tools[0]!.result = `first${apiKey}second`;
+      exporter.reset();
+      await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, apiKey);
+
+      const tool = exporter
+        .getFinishedSpans()
+        .find(span => op(span) === 'execute_tool')!;
+      expect(tool.attributes).toMatchObject({
+        'gen_ai.tool.call.arguments': expected,
+        'gen_ai.tool.call.result': 'first[REDACTED]second',
+      });
+    }
+  );
+
+  it('keeps an in-limit JSON capture valid when key masking expands it', async () => {
     const turn = turnFromFixture();
-    turn.tools[0]!.arguments = '{"api_key":"synthetic-other-secret"}';
+    const empty = String.raw`{"note":"\u0078"}`;
+    const padding = 'a'.repeat(128 * 1024 - Buffer.byteLength(empty));
+    turn.tools[0]!.arguments = String.raw`{"note":"${padding}\u0078"}`;
     exporter.reset();
-    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, 'k');
+    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, 'x');
 
     const tool = exporter
       .getFinishedSpans()
       .find(span => op(span) === 'execute_tool')!;
-    expect(tool.attributes['gen_ai.tool.call.arguments']).toBe(
-      '{"api_[REDACTED]ey":"[REDACTED]"}'
-    );
+    expect(
+      JSON.parse(String(tool.attributes['gen_ai.tool.call.arguments']))
+    ).toBe('…[truncated]');
   });
 
   it('preserves local shell working directories in both exported argument fields', async () => {

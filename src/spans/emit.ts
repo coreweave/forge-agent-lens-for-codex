@@ -18,7 +18,7 @@ import type {
 } from '../model.js';
 import {CODEX, INTEGRATION, MCP} from '../semconv.js';
 import {chatOutputMessages, finalMessages} from './messages.js';
-import {sanitizeText} from './sanitize.js';
+import {maskConfiguredKey, sanitizeText} from './sanitize.js';
 
 const AGENT_NAME = 'codex';
 const INTEGRATION_NAME = 'forge-agent-lens-for-codex';
@@ -42,8 +42,6 @@ export async function emitTurn(
   forceFlush?: () => Promise<void>,
   apiKey = ''
 ): Promise<EmittedTurn> {
-  const maskApiKey = (text: string) =>
-    apiKey ? text.replaceAll(apiKey, '[REDACTED]') : text;
   const localShellCallIds = new Set(
     turn.tools
       .filter(tool => tool.kind === 'local_shell')
@@ -54,7 +52,12 @@ export async function emitTurn(
         const preserveWorkingDirectory =
           toolCallId !== undefined && localShellCallIds.has(toolCallId);
         return truncateText(
-          maskApiKey(sanitizeText(text, preserveWorkingDirectory))
+          sanitizeText(
+            text,
+            preserveWorkingDirectory,
+            apiKey,
+            fitExpandedDocument
+          )
         );
       }
     : undefined;
@@ -70,7 +73,7 @@ export async function emitTurn(
       attributes[INTEGRATION.CODEX_CLI_VERSION] = turn.cliVersion;
     }
     if (includeContent && turn.cwd) {
-      attributes[CODEX.CWD] = truncateText(maskApiKey(turn.cwd));
+      attributes[CODEX.CWD] = truncateText(maskConfiguredKey(turn.cwd, apiKey));
     }
 
     const conversation = tracing.startConversation({
@@ -201,6 +204,13 @@ function capturePart(part: MessagePart, captureText: CaptureText): MessagePart {
     return {...part, arguments: captureText(part.arguments, part.id)};
   }
   return part;
+}
+
+function fitExpandedDocument(original: string, document: string): string {
+  if (Buffer.byteLength(document) <= MAX_CONTENT_BYTES) return document;
+  if (Buffer.byteLength(original) > MAX_CONTENT_BYTES) return document;
+
+  return JSON.stringify(TRUNCATION_MARKER);
 }
 
 function truncateText(value: string): string {

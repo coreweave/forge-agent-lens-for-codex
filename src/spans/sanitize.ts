@@ -15,34 +15,76 @@ const REDACTED = '[REDACTED]';
 /** Redact captured documents, script output envelopes, and plain header lines. */
 export function sanitizeText(
   text: string,
-  preserveWorkingDirectory = false
+  preserveWorkingDirectory = false,
+  apiKey = '',
+  fitExpandedDocument?: (original: string, document: string) => string
 ): string {
+  const multilineKey = apiKey.includes('\n');
+  let maskedKey = false;
+  const literal = {key: apiKey, redact: redactLiteral};
+
   return sanitizeAtDepth(text, 0, preserveWorkingDirectory);
+
+  function redactLiteral(value: string, before?: number): string {
+    const clean = maskConfiguredKey(value, apiKey, before);
+    maskedKey ||= clean !== value;
+    return clean;
+  }
+
+  function sanitizeAtDepth(
+    value: string,
+    depth: number,
+    preserveDirectory = false
+  ): string {
+    if (depth > MAX_DEPTH) return REDACTED;
+    const redactDocument = (source: string) =>
+      redactJson(source, depth, sanitizeAtDepth, preserveDirectory, literal);
+    const document = redactDocument(value);
+    if (document !== undefined) {
+      if (depth === 0 && maskedKey && fitExpandedDocument)
+        return fitExpandedDocument(value, document);
+      return document;
+    }
+
+    const marker = value.indexOf(OUTPUT_MARKER);
+    if (marker !== -1) {
+      const boundary = marker + OUTPUT_MARKER.length;
+      const output = redactDocument(value.slice(boundary));
+      if (output !== undefined) {
+        const prefix = redactLines(value.slice(0, boundary));
+        const capture = prefix + output;
+        return multilineKey ? redactLiteral(capture, prefix.length) : capture;
+      }
+    }
+
+    const capture = redactLines(value);
+    return multilineKey ? redactLiteral(capture) : capture;
+
+    function redactLines(source: string): string {
+      return redactJsonFragments(
+        source,
+        redactDocument,
+        redactHeaders,
+        multilineKey ? undefined : redactLiteral
+      );
+    }
+  }
 }
 
-function sanitizeAtDepth(
+/** Mask configured-key matches whose starts precede `before`. */
+export function maskConfiguredKey(
   text: string,
-  depth: number,
-  preserveWorkingDirectory = false
+  apiKey: string,
+  before = text.length
 ): string {
-  if (depth > MAX_DEPTH) return '[REDACTED]';
-  const redactDocument = (value: string) =>
-    redactJson(value, depth, sanitizeAtDepth, preserveWorkingDirectory);
-  const document = redactDocument(text);
-  if (document !== undefined) return document;
+  if (!apiKey) return text;
+  if (before === text.length) return text.replaceAll(apiKey, REDACTED);
 
-  const marker = text.indexOf(OUTPUT_MARKER);
-  if (marker !== -1) {
-    const boundary = marker + OUTPUT_MARKER.length;
-    const output = redactDocument(text.slice(boundary));
-    if (output !== undefined)
-      return redactLines(text.slice(0, boundary)) + output;
-  }
-  return redactLines(text);
-
-  function redactLines(value: string): string {
-    return redactJsonFragments(value, redactDocument, redactHeaders);
-  }
+  const searchEnd = before + apiKey.length - 1;
+  return (
+    text.slice(0, searchEnd).replaceAll(apiKey, REDACTED) +
+    text.slice(searchEnd)
+  );
 }
 
 function redactHeaders(text: string, decoded?: string): string {

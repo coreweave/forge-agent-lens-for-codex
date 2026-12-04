@@ -26,7 +26,8 @@ export function redactJson(
   text: string,
   depth: number,
   redactText: (value: string, depth: number) => string,
-  preserveWorkingDirectory: boolean
+  preserveWorkingDirectory: boolean,
+  literal: {key: string; redact: (text: string) => string}
 ): string | undefined {
   if (!/^[{["]/.test(text.trimStart())) return undefined;
   // Replace `BOM` during parsing so node offsets still index `text`.
@@ -40,6 +41,7 @@ export function redactJson(
     throw error;
   }
   if (!root || errors.length) return undefined;
+  if (text === literal.key) return JSON.stringify(literal.redact(text));
 
   const pieces: string[] = [];
   let offset = 0;
@@ -52,14 +54,29 @@ export function redactJson(
     offset = node.offset + node.length;
   }
 
+  function replaceString(node: Node, clean: string): void {
+    if (clean !== node.value) replace(node, JSON.stringify(clean));
+  }
+
   function visit(node: Node, level: number, cookieEntry: boolean): void {
     if (level > MAX_DEPTH) {
       replace(node, REDACTED_JSON);
       return;
     }
+    if (
+      node.length === literal.key.length &&
+      text.startsWith(literal.key, node.offset)
+    ) {
+      replace(node, JSON.stringify(literal.redact(literal.key)));
+      return;
+    }
     if (node.type === 'string' && typeof node.value === 'string') {
-      const clean = redactText(node.value, level + 1);
-      if (clean !== node.value) replace(node, JSON.stringify(clean));
+      const value = node.value;
+      const clean =
+        literal.key && value === literal.key
+          ? literal.redact(value)
+          : redactText(value, level + 1);
+      replaceString(node, clean);
       return;
     }
     if (node.type === 'array') {
@@ -67,7 +84,11 @@ export function redactJson(
         visit(item, level + 1, cookieEntry);
       return;
     }
-    if (node.type !== 'object') return;
+    if (node.type !== 'object') {
+      const raw = text.slice(node.offset, node.offset + node.length);
+      if (literal.redact(raw) !== raw) replace(node, REDACTED_JSON);
+      return;
+    }
     const properties = node.children ?? [];
     const keys = new Set(
       properties.map(property =>
@@ -89,7 +110,9 @@ export function redactJson(
         (keys.has('domain') && keys.has('path')));
     for (const property of properties) {
       const [key, value] = property.children!;
-      const name = String(key!.value).toLowerCase();
+      const keyText = String(key!.value);
+      const name = keyText.toLowerCase();
+      replaceString(key!, literal.redact(keyText));
       if (
         SECRET_FIELD.test(name) ||
         (name === 'value' && (cookieEntry || cookie || secretName))
@@ -102,8 +125,10 @@ export function redactJson(
         node === root &&
         key!.value === 'working_directory' &&
         value!.type === 'string'
-      )
+      ) {
+        replaceString(value!, literal.redact(String(value!.value)));
         continue;
+      }
 
       visit(value!, level + 1, name === 'cookies');
     }
@@ -114,7 +139,8 @@ export function redactJson(
 export function redactJsonFragments(
   text: string,
   redactDocument: (line: string) => string | undefined,
-  redactHeaders: (text: string, decoded?: string) => string
+  redactHeaders: (text: string, decoded?: string) => string,
+  maskLiteral: (text: string) => string = value => value
 ): string {
   let field: string | undefined;
   let expectsValue = false;
@@ -123,7 +149,8 @@ export function redactJsonFragments(
   function redactLine(line: string): string {
     if (field === undefined && !line.includes('"'))
       return (
-        redactDocument(line) ?? redactQueryCredentials(redactHeaders(line))
+        redactDocument(line) ??
+        maskLiteral(redactQueryCredentials(redactHeaders(line)))
       );
 
     const source = line.endsWith('\r') ? line.slice(0, -1) : line;
@@ -189,6 +216,6 @@ export function redactJsonFragments(
     }
 
     pieces.push(redactHeaders(line.slice(offset)));
-    return redactQueryCredentials(pieces.join(''));
+    return maskLiteral(redactQueryCredentials(pieces.join('')));
   }
 }
