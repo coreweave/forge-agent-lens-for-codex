@@ -3,12 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-PackageName: forge-agent-lens-for-codex
 
-import {parseTree, type Node, type ParseError} from 'jsonc-parser';
+import {
+  createScanner,
+  parseTree,
+  ScanError,
+  SyntaxKind,
+  type Node,
+  type ParseError,
+} from 'jsonc-parser';
+
+import {redactQueryCredentials} from './queryCredentials.js';
 
 export const MAX_DEPTH = 32;
 const SECRET_FIELD =
   /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token)$/i;
 const REDACTED_JSON = '"[REDACTED]"';
+const BOM = '\uFEFF';
 
 /** Replace sensitive value ranges without reserializing adjacent JSON literals. */
 export function redactJson(
@@ -18,10 +28,12 @@ export function redactJson(
   preserveWorkingDirectory: boolean
 ): string | undefined {
   if (!/^[{["]/.test(text.trimStart())) return undefined;
+  // Replace `BOM` during parsing so node offsets still index `text`.
+  const source = text.startsWith(BOM) ? ' ' + text.slice(BOM.length) : text;
   const errors: ParseError[] = [];
   let root: Node | undefined;
   try {
-    root = parseTree(text, errors, {disallowComments: true});
+    root = parseTree(source, errors, {disallowComments: true});
   } catch (error) {
     if (error instanceof RangeError) return REDACTED_JSON;
     throw error;
@@ -94,5 +106,75 @@ export function redactJson(
 
       visit(value!, level + 1, name === 'cookies');
     }
+  }
+}
+
+/** Mask quoted fields in failed JSON while preserving surrounding literals. */
+export function redactJsonFragments(
+  text: string,
+  redactDocument: (line: string) => string | undefined,
+  redactHeaders: (text: string) => string
+): string {
+  let field: string | undefined;
+  let expectsValue = false;
+  return text.split('\n').map(redactLine).join('\n');
+
+  function redactLine(line: string): string {
+    if (field === undefined && !line.includes('"'))
+      return (
+        redactDocument(line) ?? redactQueryCredentials(redactHeaders(line))
+      );
+
+    const source = line.endsWith('\r') ? line.slice(0, -1) : line;
+    const scanner = createScanner(source, true);
+    const pieces: string[] = [];
+    let offset = 0;
+    let continuedSecret = false;
+    let token = scanner.scan();
+    const firstTokenOffset = scanner.getTokenOffset();
+
+    for (; token !== SyntaxKind.EOF; token = scanner.scan()) {
+      if (
+        !expectsValue &&
+        field !== undefined &&
+        token === SyntaxKind.ColonToken
+      ) {
+        expectsValue = true;
+        continue;
+      }
+
+      const quoted = token === SyntaxKind.StringLiteral;
+      const error = scanner.getTokenError();
+      if (quoted && expectsValue && field !== undefined) {
+        const end = scanner.getPosition();
+        const secret = SECRET_FIELD.test(field);
+        const truncated =
+          error === ScanError.UnexpectedEndOfString && end === source.length;
+        if (error === ScanError.None || (secret && truncated)) {
+          const start = scanner.getTokenOffset();
+          continuedSecret ||= secret && start === firstTokenOffset;
+          pieces.push(
+            redactHeaders(line.slice(offset, start)),
+            secret ? REDACTED_JSON : line.slice(start, end)
+          );
+          offset = end;
+        }
+        field = undefined;
+      } else {
+        field =
+          quoted && error === ScanError.None
+            ? scanner.getTokenValue()
+            : undefined;
+      }
+      expectsValue = false;
+    }
+
+    if (!continuedSecret) {
+      const document = redactDocument(line);
+      if (document !== undefined) return document;
+    }
+
+    pieces.push(redactHeaders(line.slice(offset)));
+    return redactQueryCredentials(pieces.join(''));
   }
 }

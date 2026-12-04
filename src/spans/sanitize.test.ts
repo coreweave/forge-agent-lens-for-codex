@@ -236,9 +236,48 @@ it('preserves numeric-looking text while redacting encoded credentials', () => {
 
 it('preserves neighboring JSON lexemes when masking repeated credential fields', () => {
   const input =
-    '{ "n": 98765432101234567890, "id": "42e3", "token_type": "normal", "api_key":"one", "api_key":"two" }';
+    '\uFEFF{\n  "n": 98765432101234567890, "id": "42e3", "token_type": "normal",\n  "api_key":\n    "one", "api_key":"two"\n}';
   expect(sanitizeText(input)).toBe(
     input.replace('"one"', '"[REDACTED]"').replace('"two"', '"[REDACTED]"')
+  );
+});
+
+it('masks quoted credentials in fenced tool output and preserves neighboring text', () => {
+  const input = `Script completed
+Output:
+Authorization: Bearer ${PRIVATE}
+\`\`\`json
+{
+  "access_token": "${PRIVATE}", "message": "Authorization: denied", "n": 1.00e+03,
+  "status": "retry",
+  "api\\u005fkey"
+    :
+    "${PRIVATE}\\"suffix"
+}
+\`\`\`
+request failed: https://example.test/?jwt=${PRIVATE}&retry=1`;
+
+  expect(sanitizeText(input)).toBe(
+    input
+      .replace(`Bearer ${PRIVATE}`, '[REDACTED]')
+      .replace(`"${PRIVATE}\\"suffix"`, '"[REDACTED]"')
+      .replace(`"${PRIVATE}"`, '"[REDACTED]"')
+      .replace(`jwt=${PRIVATE}`, 'jwt=[REDACTED]')
+  );
+});
+
+it('masks complete and truncated quoted credentials in incomplete JSON', () => {
+  const input = `\uFEFF{\n  "status": "retry", "api_key": "${PRIVATE}",\n  "offset": -0, "access_token":\n    "${PRIVATE}`;
+
+  expect
+    .soft(sanitizeText(input))
+    .toBe(
+      '\uFEFF{\n  "status": "retry", "api_key": "[REDACTED]",\n  "offset": -0, "access_token":\n    "[REDACTED]"'
+    );
+
+  const fenced = `\`\`\`json\r\n{\r\n  "api_key": "${PRIVATE}\\\r\n\`\`\``;
+  expect(sanitizeText(fenced)).toBe(
+    '\`\`\`json\r\n{\r\n  "api_key": "[REDACTED]"\r\n\`\`\`'
   );
 });
 

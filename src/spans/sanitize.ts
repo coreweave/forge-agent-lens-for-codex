@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-PackageName: forge-agent-lens-for-codex
 
-import {redactQueryCredentials} from './queryCredentials.js';
-import {MAX_DEPTH, redactJson} from './structured.js';
+import {MAX_DEPTH, redactJson, redactJsonFragments} from './structured.js';
 
 const OUTPUT_MARKER = '\nOutput:\n';
 
@@ -37,17 +36,13 @@ function sanitizeAtDepth(
   return redactLines(text);
 
   function redactLines(value: string): string {
-    return value
-      .split('\n')
-      .map(line => redactDocument(line) ?? redactPlainText(line))
-      .join('\n');
+    return redactJsonFragments(value, redactDocument, redactHeaders);
   }
 }
 
-function redactPlainText(text: string): string {
-  const headers = text.replace(
+function redactHeaders(text: string): string {
+  return text.replace(
     /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key)(\s*:\s*)[^\r\n]+/gi,
     '$1$2[REDACTED]'
   );
-  return redactQueryCredentials(headers);
 }
