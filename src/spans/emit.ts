@@ -18,6 +18,7 @@ import type {
 } from '../model.js';
 import {CODEX, INTEGRATION, MCP} from '../semconv.js';
 import {chatOutputMessages, finalMessages} from './messages.js';
+import {maskConfiguredKey, sanitizeText} from './sanitize.js';
 
 const AGENT_NAME = 'codex';
 const INTEGRATION_NAME = 'forge-agent-lens-for-codex';
@@ -25,6 +26,8 @@ const MAX_CONTENT_BYTES = 128 * 1024;
 const TRUNCATION_MARKER = '…[truncated]';
 /** Keep the SDK batch queue bounded even for one unusually large turn. */
 const SPANS_PER_FLUSH = 128;
+
+type CaptureText = (text: string, toolCallId?: string) => string;
 
 export interface EmittedTurn {
   turnId: string;
@@ -36,8 +39,29 @@ export async function emitTurn(
   turn: ReconstructedTurn,
   includeContent: boolean,
   providerName: string,
-  forceFlush?: () => Promise<void>
+  forceFlush?: () => Promise<void>,
+  apiKey = ''
 ): Promise<EmittedTurn> {
+  const localShellCallIds = new Set(
+    turn.tools
+      .filter(tool => tool.kind === 'local_shell')
+      .map(tool => tool.callId)
+  );
+  const captureText = includeContent
+    ? (text: string, toolCallId?: string) => {
+        const preserveWorkingDirectory =
+          toolCallId !== undefined && localShellCallIds.has(toolCallId);
+        return truncateText(
+          sanitizeText(
+            text,
+            preserveWorkingDirectory,
+            apiKey,
+            fitExpandedDocument
+          )
+        );
+      }
+    : undefined;
+
   return tracing.runIsolated(async () => {
     const attributes: Record<string, string> = {
       [INTEGRATION.NAME]: INTEGRATION_NAME,
@@ -49,7 +73,7 @@ export async function emitTurn(
       attributes[INTEGRATION.CODEX_CLI_VERSION] = turn.cliVersion;
     }
     if (includeContent && turn.cwd) {
-      attributes[CODEX.CWD] = truncate(turn.cwd);
+      attributes[CODEX.CWD] = truncateText(maskConfiguredKey(turn.cwd, apiKey));
     }
 
     const conversation = tracing.startConversation({
@@ -62,30 +86,30 @@ export async function emitTurn(
     const turnSpan = conversation.startTurn({
       startTime: turn.startTime,
       userMessage:
-        includeContent && turn.userMessage
-          ? truncate(turn.userMessage)
+        captureText && turn.userMessage
+          ? captureText(turn.userMessage)
           : undefined,
     });
 
     try {
       let childrenSinceFlush = 0;
       for (const chat of turn.chats) {
-        emitChat(turnSpan, turn, chat, includeContent, providerName);
+        emitChat(turnSpan, turn, chat, captureText, providerName);
         if (++childrenSinceFlush === SPANS_PER_FLUSH && forceFlush) {
           await forceFlush();
           childrenSinceFlush = 0;
         }
       }
       for (const tool of turn.tools) {
-        emitTool(turnSpan, turn, tool, includeContent);
+        emitTool(turnSpan, turn, tool, captureText);
         if (++childrenSinceFlush === SPANS_PER_FLUSH && forceFlush) {
           await forceFlush();
           childrenSinceFlush = 0;
         }
       }
-      if (includeContent) {
+      if (captureText) {
         turnSpan.record({
-          outputMessages: truncateMessages(finalMessages(turn)),
+          outputMessages: captureMessages(finalMessages(turn), captureText),
         });
       }
       turnSpan.end({endTime: turn.endTime});
@@ -101,7 +125,7 @@ function emitChat(
   turnSpan: tracing.Turn,
   turn: ReconstructedTurn,
   chat: ChatCall,
-  includeContent: boolean,
+  captureText: CaptureText | undefined,
   providerName: string
 ): void {
   const llm = turnSpan.startLLM({
@@ -110,8 +134,8 @@ function emitChat(
     startTime: clamp(chat.startTime, turn.startTime, turn.endTime),
   });
   llm.record({
-    outputMessages: includeContent
-      ? truncateMessages(chatOutputMessages(chat))
+    outputMessages: captureText
+      ? captureMessages(chatOutputMessages(chat), captureText)
       : [],
     usage: usage(chat.usage),
     responseModel: turn.model,
@@ -124,13 +148,15 @@ function emitTool(
   turnSpan: tracing.Turn,
   turn: ReconstructedTurn,
   tool: ToolCall,
-  includeContent: boolean
+  captureText: CaptureText | undefined
 ): void {
   const toolSpan = turnSpan.startTool({
     name: tool.name,
     toolCallId: tool.callId,
     args:
-      includeContent && tool.arguments ? truncate(tool.arguments) : undefined,
+      captureText && tool.arguments
+        ? captureText(tool.arguments, tool.callId)
+        : undefined,
     startTime: clamp(tool.startTime, turn.startTime, turn.endTime),
   });
   if (tool.mcpServer) {
@@ -138,7 +164,7 @@ function emitTool(
   }
   toolSpan.end({
     result:
-      includeContent && tool.result != null ? truncate(tool.result) : undefined,
+      captureText && tool.result != null ? captureText(tool.result) : undefined,
     endTime: clamp(tool.endTime, turn.startTime, turn.endTime),
   });
 }
@@ -157,25 +183,37 @@ function usage(value: NormalizedUsage | undefined): Usage {
   };
 }
 
-function truncateMessages(messages: Message[]): Message[] {
+function captureMessages(
+  messages: Message[],
+  captureText: CaptureText
+): Message[] {
   return messages.map(message => ({
     ...message,
-    ...(message.content ? {content: truncate(message.content)} : {}),
-    ...(message.parts ? {parts: message.parts.map(truncatePart)} : {}),
+    ...(message.content ? {content: captureText(message.content)} : {}),
+    ...(message.parts
+      ? {parts: message.parts.map(part => capturePart(part, captureText))}
+      : {}),
   }));
 }
 
-function truncatePart(part: MessagePart): MessagePart {
+function capturePart(part: MessagePart, captureText: CaptureText): MessagePart {
   if ('content' in part && part.content) {
-    return {...part, content: truncate(part.content)};
+    return {...part, content: captureText(part.content)};
   }
   if (part.type === 'tool_call' && part.arguments) {
-    return {...part, arguments: truncate(part.arguments)};
+    return {...part, arguments: captureText(part.arguments, part.id)};
   }
   return part;
 }
 
-function truncate(value: string): string {
+function fitExpandedDocument(original: string, document: string): string {
+  if (Buffer.byteLength(document) <= MAX_CONTENT_BYTES) return document;
+  if (Buffer.byteLength(original) > MAX_CONTENT_BYTES) return document;
+
+  return JSON.stringify(TRUNCATION_MARKER);
+}
+
+function truncateText(value: string): string {
   const buffer = Buffer.from(value, 'utf8');
   if (buffer.byteLength <= MAX_CONTENT_BYTES) return value;
   const keepBytes =

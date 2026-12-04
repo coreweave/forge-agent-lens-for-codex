@@ -190,7 +190,8 @@ export async function collect(
           turn,
           config.includeContent,
           config.providerName,
-          tracing.forceFlush
+          tracing.forceFlush,
+          apiKey
         )
       );
       if (i < result.turns.length - 1) await tracing.forceFlush();
