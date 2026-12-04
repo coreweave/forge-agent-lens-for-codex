@@ -5,52 +5,120 @@
 
 const REDACTED = '[REDACTED]';
 const SECRET_QUERY_FIELD =
-  /^(jwt|token|access_token|refresh_token|api[_-]?key|signature|sig|x-amz-signature|x-amz-security-token|x-goog-signature)$/i;
+  /^(jwt|token|access_token|refresh_token|id_token|client_secret|api[_-]?key|signature|sig|x-amz-signature|x-amz-security-token|x-goog-signature)$/i;
 const MAX_QUERY_ENCODING_DEPTH = 3;
-const QUERY_PARAMETERS = Array.from(
+const TEXT_BOUNDARY = '[\\s"\'<>\\x60\\\\]';
+const QUERY_LAYERS = Array.from(
   {length: MAX_QUERY_ENCODING_DEPTH + 1},
-  (_, depth) => ({
-    pattern: queryParameterPattern(depth),
-    replacement: encodeMarker(depth),
-  })
+  (_, depth) => queryLayer(depth)
 );
 
 export function redactQueryCredentials(text: string): string {
-  let redacted = text;
-
-  for (const {pattern, replacement} of QUERY_PARAMETERS) {
-    redacted = redacted.replace(
-      pattern,
-      (parameter: string, delimiter: string, key: string, equals: string) => {
-        const decodedKey = decodeQueryKey(key);
-        if (!SECRET_QUERY_FIELD.test(decodedKey)) return parameter;
-
-        return delimiter + key + equals + replacement;
-      }
-    );
+  for (const layer of QUERY_LAYERS) {
+    text = redactLayer(text, layer);
   }
 
-  return redacted;
+  return text;
 }
 
-function queryParameterPattern(depth: number): RegExp {
-  if (depth === 0)
-    return /([?&](?:amp;)?)([^=&#\s"'<>`\\]+)(=)([^&#\s"'<>`\\)]*)/gi;
+function redactLayer(
+  text: string,
+  layer: ReturnType<typeof queryLayer>
+): string {
+  const pieces: string[] = [];
+  let copiedUntil = 0;
+  let keyStart: number | undefined;
+  let valueStart: number | undefined;
+  let wrapperDepth = 0;
 
-  const prefix = `%${'25'.repeat(depth - 1)}`;
-  const delimiter = `${prefix}(?:3f|26)`;
-  const equals = `${prefix}3d`;
-  const boundary = `${prefix}(?:26|23|22|27|20|3c|3e)|[&#\\s"'<>\x60\\\\)]`;
-  const key = `(?:(?!${equals}|${boundary}).)+`;
-  const value = `(?:(?!${boundary}).)*`;
+  for (const token of text.matchAll(layer.tokens)) {
+    const {groups, index} = token;
+    const end = index + token[0].length;
+    if (groups?.wrapper || groups?.paren) {
+      if (token[0] === '(') {
+        if (
+          wrapperDepth > 0 ||
+          (groups.wrapper && keyStart === undefined && valueStart === undefined)
+        )
+          wrapperDepth++;
+      } else if (wrapperDepth > 0) {
+        wrapperDepth--;
+        if (wrapperDepth === 0) {
+          redactValue(index);
+          keyStart = undefined;
+        }
+      }
+      continue;
+    }
+    if (groups?.equals) {
+      if (keyStart !== undefined && keyStart < index) {
+        const key = text.slice(keyStart, index);
+        if (SECRET_QUERY_FIELD.test(decodeQueryKey(key, layer.depth)))
+          valueStart = end;
+      }
+      keyStart = undefined;
+      continue;
+    }
+    if (groups?.question) {
+      if (valueStart === undefined && keyStart === undefined) keyStart = end;
+      continue;
+    }
 
-  return new RegExp(`(${delimiter})(${key})(${equals})(${value})`, 'gi');
+    redactValue(index);
+    keyStart = groups?.ampersand ? end : undefined;
+    if (!groups?.ampersand && !groups?.fragment) wrapperDepth = 0;
+  }
+
+  redactValue(text.length);
+  if (!pieces.length) return text;
+
+  pieces.push(text.slice(copiedUntil));
+  return pieces.join('');
+
+  function redactValue(end: number): void {
+    if (valueStart === undefined) return;
+
+    pieces.push(text.slice(copiedUntil, valueStart), layer.replacement);
+    copiedUntil = end;
+    valueStart = undefined;
+  }
 }
 
-function decodeQueryKey(key: string): string {
+function queryLayer(depth: number) {
+  const prefix = `%${'25'.repeat(Math.max(0, depth - 1))}`;
+  const question = depth === 0 ? '\\?(?:amp;)?' : `${prefix}3f`;
+  const ampersand = depth === 0 ? '&(?:amp;)?' : `${prefix}26`;
+  const equals = depth === 0 ? '=' : `${prefix}3d`;
+  const fragment = depth === 0 ? '#' : `#|${prefix}23`;
+  const textEnd =
+    depth === 0
+      ? TEXT_BOUNDARY
+      : `${TEXT_BOUNDARY}|&|${prefix}(?:22|27|20|3c|3e)`;
+  const schemeSeparator = depth === 0 ? '://' : `${prefix}3a(?:${prefix}2f){2}`;
+  const wrapper = `\\((?=https?${schemeSeparator})`;
+
+  return {
+    depth,
+    tokens: new RegExp(
+      [
+        `(?<question>${question})`,
+        `(?<ampersand>${ampersand})`,
+        `(?<equals>${equals})`,
+        `(?<fragment>${fragment})`,
+        `(?<wrapper>${wrapper})`,
+        '(?<paren>[()])',
+        textEnd,
+      ].join('|'),
+      'gi'
+    ),
+    replacement: encodeMarker(depth),
+  };
+}
+
+function decodeQueryKey(key: string, outerDepth: number): string {
   let decoded = key;
 
-  for (let depth = 0; depth < MAX_QUERY_ENCODING_DEPTH; depth++) {
+  for (let depth = 0; depth <= outerDepth; depth++) {
     if (!decoded.includes('%')) return decoded;
 
     try {

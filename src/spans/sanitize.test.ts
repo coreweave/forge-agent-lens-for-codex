@@ -3,11 +3,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-PackageName: forge-agent-lens-for-codex
 
+import fc from 'fast-check';
 import {expect, it} from 'vitest';
 
 import {sanitizeText} from './sanitize.js';
 
 const PRIVATE = 'sensitive-test-value';
+const QUERY_FIELDS = [
+  'jwt',
+  'TOKEN',
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'client_secret',
+  'api_key',
+  'signature',
+  'sig',
+  'X-Amz-Signature',
+  'X-Amz-Security-Token',
+  'X-Goog-Signature',
+  '%6Awt',
+] as const;
 
 it('redacts headers and cookie jars while retaining operational content', () => {
   const result = JSON.parse(
@@ -48,25 +64,10 @@ it('redacts headers and cookie jars while retaining operational content', () => 
 });
 
 it('redacts signed query credentials across URLs and encoding without losing diagnostics', () => {
-  const fields = [
-    'jwt',
-    'TOKEN',
-    'access_token',
-    'refresh_token',
-    'api_key',
-    'signature',
-    'sig',
-    'X-Amz-Signature',
-    'X-Amz-Security-Token',
-    'X-Goog-Signature',
-    '%6Awt',
-  ];
-
-  for (const field of fields) {
+  for (const field of QUERY_FIELDS) {
     const input = `https://unrelated.example/proof.png?width=100&${field}=${PRIVATE}%26suffix&theme=night#preview`;
     const expected = `https://unrelated.example/proof.png?width=100&${field}=[REDACTED]&theme=night#preview`;
     expect(sanitizeText(input)).toBe(expected);
-    expect(sanitizeText(sanitizeText(input))).toBe(expected);
   }
 
   const input = `https://image.example/proof.png?jwt=${PRIVATE}&width=100`;
@@ -98,6 +99,107 @@ it('redacts signed query credentials across URLs and encoding without losing dia
       'query token names; /path?token_count=12&key=value&jwt%=ordinary'
     )
   ).toBe('query token names; /path?token_count=12&key=value&jwt%=ordinary');
+});
+
+it('redacts nested queries and complete parenthesized values at supported depths', () => {
+  const prefix = 'https://outer.test/?next=https://inner.test/?';
+  const query = `%69d_token=${PRIVATE}(part)tail&client_secret=${PRIVATE})tail&client_id=keep#preview`;
+  const expected =
+    '%69d_token=[REDACTED]&client_secret=[REDACTED]&client_id=keep#preview';
+
+  for (let depth = 0; depth <= 3; depth++) {
+    const input = `retry ${encodeLayers(prefix + query, depth)} failed`;
+    expect(sanitizeText(input)).toBe(
+      `retry ${encodeLayers(prefix + expected, depth)} failed`
+    );
+  }
+
+  const wrapped = `(https://inner.test/?token=${PRIVATE}(part)), retrying`;
+  expect(sanitizeText(wrapped)).toBe(
+    '(https://inner.test/?token=[REDACTED]), retrying'
+  );
+  const tooDeep = encodeLayers(`https://inner.test/?token=${PRIVATE}`, 4);
+  expect(sanitizeText(tooDeep)).toBe(tooDeep);
+  const tooDeepKey = encodeLayers(
+    `https://inner.test/?%2569d_token=${PRIVATE}`,
+    3
+  );
+  expect(sanitizeText(tooDeepKey)).toBe(tooDeepKey);
+});
+
+it('preserves link boundaries and ordinary keys when redacting query credentials', () => {
+  const cases = [
+    [
+      '[one](https://example.test/?token=one)[two](https://example.test/?token=two)',
+      '[one](https://example.test/?token=[REDACTED])[two](https://example.test/?token=[REDACTED])',
+    ],
+    [
+      'https://example.test/api(v2?token=sample)',
+      'https://example.test/api(v2?token=[REDACTED]',
+    ],
+    [
+      'https://example.test/?filter?token=public-label&client_id=keep',
+      'https://example.test/?filter?token=public-label&client_id=keep',
+    ],
+    [
+      'https://example.test/??token=public-label&token=sample',
+      'https://example.test/??token=public-label&token=[REDACTED]',
+    ],
+  ] as const;
+
+  for (const [input, expected] of cases) {
+    for (let depth = 0; depth <= 3; depth++) {
+      expect(sanitizeText(encodeLayers(input, depth))).toBe(
+        encodeLayers(expected, depth)
+      );
+    }
+  }
+
+  const mixed =
+    'https%3A%2F%2Fone.test%2F%3Ftoken%3Dsample(%20https://two.test/?token=other)';
+  const expected =
+    'https%3A%2F%2Fone.test%2F%3Ftoken%3D%5BREDACTED%5D%20https://two.test/?token=[REDACTED]';
+  expect(sanitizeText(mixed)).toBe(expected);
+  expect(sanitizeText(expected)).toBe(expected);
+});
+
+it('bounds CPU time for long runs of malformed query starts', () => {
+  const malformed = '?'.repeat(65_536) + PRIVATE;
+  const encoded = encodeLayers(malformed, 3);
+  const start = process.cpuUsage();
+  const rawResult = sanitizeText(malformed);
+  const encodedResult = sanitizeText(encoded);
+  const elapsed = process.cpuUsage(start);
+
+  expect(elapsed.user + elapsed.system).toBeLessThan(1_000_000);
+  expect(rawResult).toBe(malformed);
+  expect(encodedResult).toBe(encoded);
+});
+
+it('preserves neighboring query data and is idempotent across URL encodings', () => {
+  const value = fc.string({
+    unit: fc.constantFrom('a', 'Z', '7', '(', ')', '?', '='),
+    minLength: 1,
+    maxLength: 24,
+  });
+  fc.assert(
+    fc.property(
+      fc.constantFrom(...QUERY_FIELDS),
+      value,
+      value,
+      (field, secret, clientId) => {
+        const prefix = `https://example.test/?client_id=${clientId}&${field}=`;
+        const suffix = '&state=ready#preview';
+        for (let depth = 0; depth <= 3; depth++) {
+          const input = `fetch("${encodeLayers(prefix + secret + suffix, depth)}") failed`;
+          const expected = `fetch("${encodeLayers(prefix + '[REDACTED]' + suffix, depth)}") failed`;
+          const sanitized = sanitizeText(input);
+          expect(sanitized).toBe(expected);
+          expect(sanitizeText(sanitized)).toBe(expected);
+        }
+      }
+    )
+  );
 });
 
 it('redacts query credentials in structured and wrapped tool output while retaining failure evidence', () => {
@@ -139,3 +241,11 @@ it('preserves neighboring JSON lexemes when masking repeated credential fields',
     input.replace('"one"', '"[REDACTED]"').replace('"two"', '"[REDACTED]"')
   );
 });
+
+function encodeLayers(value: string, depth: number): string {
+  for (let layer = 0; layer < depth; layer++) {
+    value = encodeURIComponent(value);
+  }
+
+  return value;
+}
