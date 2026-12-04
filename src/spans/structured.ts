@@ -14,7 +14,8 @@ const REDACTED_JSON = '"[REDACTED]"';
 export function redactJson(
   text: string,
   depth: number,
-  redactText: (value: string, depth: number) => string
+  redactText: (value: string, depth: number) => string,
+  preserveWorkingDirectory: boolean
 ): string | undefined {
   if (!/^[{["]/.test(text.trimStart())) return undefined;
   const errors: ParseError[] = [];
@@ -81,9 +82,17 @@ export function redactJson(
         (name === 'value' && (cookieEntry || cookie || secretName))
       ) {
         replace(value!, REDACTED_JSON);
-      } else {
-        visit(value!, level + 1, name === 'cookies');
+        continue;
       }
+      if (
+        preserveWorkingDirectory &&
+        node === root &&
+        key!.value === 'working_directory' &&
+        value!.type === 'string'
+      )
+        continue;
+
+      visit(value!, level + 1, name === 'cookies');
     }
   }
 }

@@ -9,10 +9,21 @@ import {MAX_DEPTH, redactJson} from './structured.js';
 const OUTPUT_MARKER = '\nOutput:\n';
 
 /** Redact captured documents, script output envelopes, and plain header lines. */
-export function sanitizeText(text: string, depth = 0): string {
+export function sanitizeText(
+  text: string,
+  preserveWorkingDirectory = false
+): string {
+  return sanitizeAtDepth(text, 0, preserveWorkingDirectory);
+}
+
+function sanitizeAtDepth(
+  text: string,
+  depth: number,
+  preserveWorkingDirectory = false
+): string {
   if (depth > MAX_DEPTH) return '[REDACTED]';
   const redactDocument = (value: string) =>
-    redactJson(value, depth, sanitizeText);
+    redactJson(value, depth, sanitizeAtDepth, preserveWorkingDirectory);
   const document = redactDocument(text);
   if (document !== undefined) return document;
 
