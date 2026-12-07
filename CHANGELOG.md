@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/coreweave/forge-agent-lens-for-codex/compare/v0.1.2...v0.1.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* find the API key saved by current wandb login ([#11](https://github.com/coreweave/forge-agent-lens-for-codex/issues/11)) ([1cbb466](https://github.com/coreweave/forge-agent-lens-for-codex/commit/1cbb466ed5316d775d96170c8569bf738d4b0342))
+
 ## [0.1.2](https://github.com/coreweave/forge-agent-lens-for-codex/compare/v0.1.1...v0.1.2) (2026-12-01)
 
 
