@@ -155,6 +155,192 @@ describe('emitTurn', () => {
     ).toBeDefined();
   });
 
+  it('redacts captured credentials and preserves identifiers in emitted spans', async () => {
+    const turn = turnFromFixture();
+    const apiKey = 'synthetic-configured-api-key-value';
+    const redacted = '[REDACTED]';
+    const message = (id: string) =>
+      JSON.stringify({id, authorization: `synthetic-${id}`, note: apiKey});
+    const expected = (id: string) =>
+      JSON.stringify({id, authorization: redacted, note: redacted});
+    const path = '/tmp/run?token=notes&sig=draft#1';
+    turn.cwd = `${path}/${apiKey}`;
+    turn.userMessage = message('user');
+    turn.finalAssistantMessage = message('final');
+    turn.chats[0]!.reasoning = message('reasoning');
+    turn.chats[0]!.text = message('chat');
+    turn.chats[0]!.toolCalls[0]!.arguments = message('chat-arguments');
+    turn.tools[0]!.arguments = String.raw`{"note":"synthetic\u002dconfigured-api-key-value https://example.test/?token=synthetic-tool-arguments","echo":"synthetic\u002dconfigured-api-key-value","label":"\u0078","n":1.00e+03}`;
+    const truncation = '…[truncated]';
+    const result = 'fetch failed: https://example.test/?token=';
+    const resultSuffix = '&status=403\n';
+    const padding = 'x'.repeat(
+      128 * 1024 -
+        Buffer.byteLength(truncation) -
+        result.length -
+        resultSuffix.length -
+        2 * redacted.length
+    );
+    turn.tools[0]!.result = `${result}synthetic-result${resultSuffix}${padding}${apiKey} trailing output`;
+    exporter.reset();
+    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, apiKey);
+
+    const emitted = exporter.getFinishedSpans();
+    const root = emitted.find(span => op(span) === 'invoke_agent')!;
+    const chat = emitted.find(span => op(span) === 'chat')!;
+    const tool = emitted.find(span => op(span) === 'execute_tool')!;
+    expect(JSON.stringify(emitted.map(span => span.attributes))).not.toContain(
+      apiKey
+    );
+    expect(root.attributes['codex.cwd']).toBe(`${path}/${redacted}`);
+    expect(
+      JSON.parse(String(root.attributes['gen_ai.input.messages']))[0].parts
+    ).toEqual([{type: 'text', content: expected('user')}]);
+    expect(
+      JSON.parse(String(root.attributes['gen_ai.output.messages']))[0].content
+    ).toBe(expected('final'));
+    expect(
+      JSON.parse(String(chat.attributes['gen_ai.output.messages']))[0].parts
+    ).toMatchObject([
+      {content: expected('reasoning')},
+      {content: expected('chat')},
+      {arguments: expected('chat-arguments')},
+    ]);
+    expect(tool.attributes['gen_ai.tool.call.arguments']).toBe(
+      String.raw`{"note":"[REDACTED] https://example.test/?token=[REDACTED]","echo":"[REDACTED]","label":"\u0078","n":1.00e+03}`
+    );
+    expect(tool.attributes['gen_ai.tool.call.result']).toBe(
+      `${result}${redacted}${resultSuffix}${padding}${redacted}${truncation}`
+    );
+  });
+
+  it.each([
+    {
+      apiKey: 'k',
+      input: '{"api_key":"synthetic-other-secret"}',
+      expected: '{"api_[REDACTED]ey":"[REDACTED]"}',
+    },
+    {
+      apiKey: 'true',
+      input: String.raw`{"enabled":true,"note":"\u0074rue","n":1.00e+03}`,
+      expected: '{"enabled":"[REDACTED]","note":"[REDACTED]","n":1.00e+03}',
+    },
+    {
+      apiKey: '"',
+      input: String.raw`tool said "example"
+{"note":"synthetic \"quoted\"","enabled":true}`,
+      expected:
+        'tool said [REDACTED]example[REDACTED]\n{"note":"synthetic [REDACTED]quoted[REDACTED]","enabled":true}',
+    },
+    {
+      apiKey: '\n',
+      input: '{\n"note":"first\\nsecond"\n}',
+      expected: '{\n"note":"first[REDACTED]second"\n}',
+    },
+    {
+      apiKey: '[12345]',
+      input: String.raw`{"note":"[12345]","escaped":"\u005b12345]","nested":"{\"arr\":[12345],\"n\":42}"}`,
+      expected: String.raw`{"note":"[REDACTED]","escaped":"[REDACTED]","nested":"{\"arr\":\"[REDACTED]\",\"n\":42}"}`,
+    },
+    {
+      apiKey: 'sentinel\n[0]',
+      input: 'before sentinel\n[0]\nafter',
+      expected: 'before [REDACTED]\nafter',
+    },
+    {
+      apiKey: 'Output:\n[0]',
+      input: 'Script completed\nOutput:\n[0]',
+      expected: 'Script completed\n[REDACTED]',
+    },
+    {
+      apiKey: '\n[0]',
+      input: 'Script completed\nOutput:\n[\n[0]\n]',
+      expected: 'Script completed\nOutput:\n[\n[0]\n]',
+    },
+  ])(
+    'masks configured keys while keeping JSON valid ($apiKey)',
+    async ({apiKey, input, expected}) => {
+      const turn = turnFromFixture();
+      turn.tools[0]!.arguments = input;
+      turn.tools[0]!.result = `first${apiKey}second`;
+      exporter.reset();
+      await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, apiKey);
+
+      const tool = exporter
+        .getFinishedSpans()
+        .find(span => op(span) === 'execute_tool')!;
+      expect(tool.attributes).toMatchObject({
+        'gen_ai.tool.call.arguments': expected,
+        'gen_ai.tool.call.result': 'first[REDACTED]second',
+      });
+    }
+  );
+
+  it('keeps an in-limit JSON capture valid when key masking expands it', async () => {
+    const turn = turnFromFixture();
+    const empty = String.raw`{"note":"\u0078"}`;
+    const padding = 'a'.repeat(128 * 1024 - Buffer.byteLength(empty));
+    turn.tools[0]!.arguments = String.raw`{"note":"${padding}\u0078"}`;
+    exporter.reset();
+    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, 'x');
+
+    const tool = exporter
+      .getFinishedSpans()
+      .find(span => op(span) === 'execute_tool')!;
+    expect(
+      JSON.parse(String(tool.attributes['gen_ai.tool.call.arguments']))
+    ).toBe('…[truncated]');
+  });
+
+  it('preserves local shell working directories in both exported argument fields', async () => {
+    const apiKey = 'synthetic-configured-api-key-value';
+    const cwd = '/tmp/run?token=notes&sig=draft#1';
+    const action = {
+      type: 'exec',
+      working_directory: `${cwd}/${apiKey}`,
+      command: ['echo', 'https://example.test/?token=synthetic-command'],
+    };
+    const lines = multiToolTurn().map(parseLineMaybe);
+    const toolIndex = lines.findIndex(
+      line =>
+        line?.type === 'response_item' && line.payload.type === 'function_call'
+    );
+    const toolLine = lines[toolIndex];
+    if (toolLine?.type !== 'response_item')
+      throw new Error('Expected a tool response item');
+    lines[toolIndex] = {
+      ...toolLine,
+      payload: {
+        type: 'local_shell_call',
+        call_id: 'call_1',
+        action: {...action, type: 'exec'},
+      },
+    };
+    const turn = reconstructTurns(lines, {fallbackSessionId: 'x'}).turns[0]!;
+    exporter.reset();
+    await emitTurn(turn, true, DEFAULT_PROVIDER_NAME, undefined, apiKey);
+
+    const expected = JSON.stringify({
+      ...action,
+      working_directory: `${cwd}/[REDACTED]`,
+      command: ['echo', 'https://example.test/?token=[REDACTED]'],
+    });
+    const emitted = exporter.getFinishedSpans();
+    const chat = emitted.find(span => op(span) === 'chat')!;
+    const tool = emitted.find(
+      span => span.attributes['gen_ai.tool.name'] === 'local_shell'
+    )!;
+    expect(tool.attributes['gen_ai.tool.call.arguments']).toBe(expected);
+    expect(
+      JSON.parse(String(chat.attributes['gen_ai.output.messages']))[0].parts
+    ).toContainEqual({
+      type: 'tool_call',
+      name: 'local_shell',
+      id: 'call_1',
+      arguments: expected,
+    });
+  });
+
   it('backdates and clamps child timestamps to the turn window', async () => {
     const turn = turnFromFixture();
     turn.chats[0]!.startTime = new Date(turn.startTime.getTime() - 1000);
